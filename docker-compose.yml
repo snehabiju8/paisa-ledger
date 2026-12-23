@@ -1,7 +1,8 @@
 name: paisa-ledger
 
 x-app-env: &app-env
-  DATABASE_URL: postgresql://ledger_app:app@postgres:5432/paisa
+  DATABASE_URL: ${DATABASE_URL:-postgresql://ledger_app:app@postgres:5432/paisa}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
   ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token}
   LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
   LLM_MODEL: ${LLM_MODEL:-qwen2.5:3b-instruct}
@@ -14,8 +15,8 @@ services:
   postgres:
     image: postgres:17-alpine
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
     command: ["postgres", "-c", "max_connections=200"]
     ports:
       - "${PG_HOST_PORT:-5544}:5432"
@@ -25,15 +26,29 @@ services:
     healthcheck:
       # TCP check: the temporary init server only listens on the unix socket,
       # so this stays unhealthy until the init scripts have finished.
-      test: ["CMD-SHELL", "psql -h 127.0.0.1 -U postgres -d paisa -tAc 'select 1' >/dev/null"]
+      test: ["CMD-SHELL", "psql -h 127.0.0.1 -U $$POSTGRES_USER -d paisa -tAc 'select 1' >/dev/null"]
       interval: 2s
       timeout: 3s
       retries: 30
 
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
   migrate:
     image: ghcr.io/amacneil/dbmate:2
     environment:
-      DATABASE_URL: postgres://ledger_owner:owner@postgres:5432/paisa?sslmode=disable
+      DATABASE_URL: ${MIGRATE_DATABASE_URL:-postgres://ledger_owner:owner@postgres:5432/paisa?sslmode=disable}
       DBMATE_MIGRATIONS_DIR: /migrations
       DBMATE_NO_DUMP_SCHEMA: "true"
     command: ["--wait", "up"]
@@ -51,6 +66,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      redis:
+        condition: service_healthy
     restart: unless-stopped
 
   worker:
@@ -62,6 +79,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      redis:
+        condition: service_healthy
     restart: unless-stopped
 
   ollama:
@@ -85,15 +104,19 @@ services:
     profiles: ["test"]
     build: { context: ., target: dev }
     environment:
-      DATABASE_URL: postgresql://ledger_app:app@postgres:5432/paisa_test
-      OWNER_DATABASE_URL: postgresql://ledger_owner:owner@postgres:5432/paisa_test
-      ADMIN_DATABASE_URL: postgresql://postgres:postgres@postgres:5432/postgres
+      DATABASE_URL: ${TEST_DATABASE_URL:-postgresql://ledger_app:app@postgres:5432/paisa_test}
+      OWNER_DATABASE_URL: ${TEST_OWNER_DATABASE_URL:-postgresql://ledger_owner:owner@postgres:5432/paisa_test}
+      ADMIN_DATABASE_URL: ${TEST_ADMIN_DATABASE_URL:-postgresql://postgres:postgres@postgres:5432/postgres}
+      REDIS_URL: ${TEST_REDIS_URL:-redis://redis:6379/1}
       LLM_PROVIDER: mock
     command: ["pytest", "-q"]
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
 
 volumes:
   pgdata:
+  redisdata:
   ollama:
