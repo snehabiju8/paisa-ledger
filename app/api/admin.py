@@ -108,8 +108,12 @@ async def review_queue(status: Literal["held"] = "held", limit: int = Query(50, 
     )
 
 
-@router.patch("/risk-rules/{code}", response_model=RuleOut, dependencies=[Depends(require_admin)])
-async def update_risk_rule(code: str, body: RuleUpdate):
+@router.patch("/risk-rules/{code}", response_model=RuleOut)
+async def update_risk_rule(
+    code: str,
+    body: RuleUpdate,
+    actor: str = Depends(require_admin),
+):
     """Turn a rule on or off, or replace its thresholds. It applies to the next transfer."""
     if code not in PARAMS:
         raise DomainError("RULE_NOT_FOUND", "no such risk rule", 404)
@@ -123,7 +127,8 @@ async def update_risk_rule(code: str, body: RuleUpdate):
             first = exc.errors()[0]
             where = ".".join(str(p) for p in ("params", *first["loc"]))
             raise DomainError("VALIDATION_ERROR", f"{where}: {first['msg']}", 400) from exc
-    async with get_pool().connection() as conn:
+    async with get_pool().connection() as conn, conn.transaction():
+        await conn.execute("SELECT set_config('app.actor', %s, true)", (actor,))
         cur = await conn.execute(
             "UPDATE risk_rules SET enabled = coalesce(%s, enabled), "
             "       params = coalesce(%s, params), updated_at = now() "

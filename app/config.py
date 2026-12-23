@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     db_pool_min: int = 2
     db_pool_max: int = 20
 
-    # Redis service URL (configured for future caching / rate-limiting; money paths stay in Postgres).
+    # Redis URL (for future caching/rate limits; money paths stay in Postgres).
     redis_url: str = "redis://localhost:6379/0"
 
     admin_token: str = "dev-admin-token"

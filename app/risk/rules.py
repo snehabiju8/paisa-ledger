@@ -35,6 +35,18 @@ class Hit:
     details: dict
 
 
+@dataclass(frozen=True)
+class DecisionTrace:
+    """Everything needed to audit a risk-rule evaluation, even when no rules fired."""
+
+    rules_evaluated: list[str]
+    rule_params: dict[str, dict]
+    hits: list[Hit]
+
+    def hit_dicts(self) -> list[dict]:
+        return [{"code": h.code, "action": h.action, "details": h.details} for h in self.hits]
+
+
 async def _large_amount(conn: AsyncConnection, p: Payment, params: dict) -> dict | None:
     if p.amount <= params["threshold_paise"]:
         return None
@@ -111,17 +123,27 @@ CHECKS: dict[str, tuple[tuple[str, ...], Check]] = {
 }
 
 
-async def evaluate(conn: AsyncConnection, payment: Payment) -> list[Hit]:
-    """Every enabled rule that this payment trips."""
+async def evaluate_with_trace(conn: AsyncConnection, payment: Payment) -> DecisionTrace:
+    """Every enabled rule matching this payment type, its params snapshot, and its hits."""
     cur = await conn.execute(
         "SELECT code, action, params FROM risk_rules WHERE enabled ORDER BY code"
     )
-    hits = []
+    rules_evaluated: list[str] = []
+    rule_params: dict[str, dict] = {}
+    hits: list[Hit] = []
     for rule in await cur.fetchall():
-        types, check = CHECKS[rule["code"]]
+        code = rule["code"]
+        types, check = CHECKS[code]
         if payment.type not in types:
             continue
+        rules_evaluated.append(code)
+        rule_params[code] = {"action": rule["action"], "params": rule["params"]}
         details = await check(conn, payment, rule["params"])
         if details is not None:
-            hits.append(Hit(rule["code"], rule["action"], details))
-    return hits
+            hits.append(Hit(code, rule["action"], details))
+    return DecisionTrace(rules_evaluated=rules_evaluated, rule_params=rule_params, hits=hits)
+
+
+async def evaluate(conn: AsyncConnection, payment: Payment) -> list[Hit]:
+    """Every enabled rule that this payment trips."""
+    return (await evaluate_with_trace(conn, payment)).hits

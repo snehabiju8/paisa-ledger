@@ -25,7 +25,7 @@ from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 
 from app.errors import DomainError
-from app.risk import rules
+from app.risk import audit, rules
 
 LOCK_TIMEOUT = "5s"
 
@@ -154,35 +154,140 @@ def _status_for(hits: list[rules.Hit]) -> str:
     return "held" if any(hit.action == "hold" for hit in hits) else "posted"
 
 
+def _decision_record(
+    *,
+    transfer_id: int | None,
+    transfer_type: str,
+    actor: str,
+    from_account_id: int | None,
+    to_account_id: int | None,
+    amount_paise: int,
+    inputs: dict,
+    trace: rules.DecisionTrace | None,
+    final_decision: str,
+    rejection_code: str | None = None,
+    rejection_reason: str | None = None,
+) -> audit.DecisionRecord:
+    return audit.DecisionRecord(
+        transfer_id=transfer_id,
+        transfer_type=transfer_type,
+        actor=actor,
+        from_account_id=from_account_id,
+        to_account_id=to_account_id,
+        amount_paise=amount_paise,
+        inputs=inputs,
+        rules_evaluated=list(trace.rules_evaluated) if trace else [],
+        rule_params=dict(trace.rule_params) if trace else {},
+        rules_hit=trace.hit_dicts() if trace else [],
+        final_decision=final_decision,
+        rejection_code=rejection_code,
+        rejection_reason=rejection_reason,
+    )
+
+
+async def _record_failure(
+    conn: AsyncConnection,
+    *,
+    exc: Exception,
+    transfer_type: str,
+    actor: str,
+    from_account_id: int | None,
+    to_account_id: int | None,
+    amount_paise: int,
+    inputs: dict,
+    trace: rules.DecisionTrace | None,
+) -> None:
+    if isinstance(exc, DomainError):
+        final_decision, code, reason = "rejected", exc.code, exc.message
+    else:
+        final_decision, code, reason = "error", type(exc).__name__, str(exc)[:500]
+    await audit.defer_or_record_idle(
+        conn,
+        _decision_record(
+            transfer_id=None,
+            transfer_type=transfer_type,
+            actor=actor,
+            from_account_id=from_account_id,
+            to_account_id=to_account_id,
+            amount_paise=amount_paise,
+            inputs=inputs,
+            trace=trace,
+            final_decision=final_decision,
+            rejection_code=code,
+            rejection_reason=reason,
+        ),
+    )
+
+
 async def top_up(
     conn: AsyncConnection, *, user_id: int, wallet_id: int, amount: int, note: str | None = None
 ) -> dict:
     """Money enters from the outside world: cash_in -> wallet."""
     actor = f"user:{user_id}"
-    async with conn.transaction():
-        await _set_context(conn, actor)
-        cash_in = await _system_account_id(conn, "cash_in")
-        accounts = await _lock_accounts(conn, [cash_in, wallet_id])
+    cash_in: int | None = None
+    trace: rules.DecisionTrace | None = None
+    inputs: dict = {
+        "transfer_type": "topup",
+        "source_id": None,
+        "source_user_id": None,
+        "destination_id": wallet_id,
+        "amount_paise": amount,
+    }
+    try:
+        async with conn.transaction():
+            await _set_context(conn, actor)
+            cash_in = await _system_account_id(conn, "cash_in")
+            inputs["source_id"] = cash_in
+            accounts = await _lock_accounts(conn, [cash_in, wallet_id])
 
-        wallet = accounts.get(wallet_id)
-        _require_own_wallet(wallet, user_id)
-        _require_active(wallet)
+            wallet = accounts.get(wallet_id)
+            _require_own_wallet(wallet, user_id)
+            _require_active(wallet)
 
-        hits = await rules.evaluate(conn, rules.Payment("topup", cash_in, None, wallet_id, amount))
-        transfer = await _insert_transfer(
+            trace = await rules.evaluate_with_trace(
+                conn, rules.Payment("topup", cash_in, None, wallet_id, amount)
+            )
+            transfer = await _insert_transfer(
+                conn,
+                type_="topup",
+                status=_status_for(trace.hits),
+                amount=amount,
+                source_id=cash_in,
+                destination_id=wallet_id,
+                initiated_by=actor,
+                note=note,
+            )
+            if transfer["status"] == "posted":
+                await _move_money(conn, transfer)
+            await _flag(conn, transfer["id"], trace.hits)
+            await audit.record(
+                conn,
+                _decision_record(
+                    transfer_id=transfer["id"],
+                    transfer_type="topup",
+                    actor=actor,
+                    from_account_id=cash_in,
+                    to_account_id=wallet_id,
+                    amount_paise=amount,
+                    inputs=inputs,
+                    trace=trace,
+                    final_decision=transfer["status"],
+                ),
+            )
+            return transfer
+    except Exception as exc:
+        await _record_failure(
             conn,
-            type_="topup",
-            status=_status_for(hits),
-            amount=amount,
-            source_id=cash_in,
-            destination_id=wallet_id,
-            initiated_by=actor,
-            note=note,
+            exc=exc,
+            transfer_type="topup",
+            actor=actor,
+            from_account_id=cash_in,
+            to_account_id=wallet_id,
+            amount_paise=amount,
+            inputs=inputs,
+            trace=trace,
         )
-        if transfer["status"] == "posted":
-            await _move_money(conn, transfer)
-        await _flag(conn, transfer["id"], hits)
-        return transfer
+        raise
 
 
 async def pay(
@@ -195,40 +300,76 @@ async def pay(
     note: str | None = None,
 ) -> dict:
     """Wallet to wallet (p2p)."""
-    if from_wallet_id == to_wallet_id:
-        raise DomainError("SAME_WALLET", "source and destination wallets must differ")
-
     actor = f"user:{user_id}"
-    async with conn.transaction():
-        await _set_context(conn, actor)
-        accounts = await _lock_accounts(conn, [from_wallet_id, to_wallet_id])
+    trace: rules.DecisionTrace | None = None
+    inputs: dict = {
+        "transfer_type": "p2p",
+        "source_id": from_wallet_id,
+        "source_user_id": user_id,
+        "destination_id": to_wallet_id,
+        "amount_paise": amount,
+    }
+    try:
+        if from_wallet_id == to_wallet_id:
+            raise DomainError("SAME_WALLET", "source and destination wallets must differ")
 
-        source = accounts.get(from_wallet_id)
-        _require_own_wallet(source, user_id)
-        destination = accounts.get(to_wallet_id)
-        if destination is None or destination.kind != "user_wallet":
-            raise DomainError("PAYEE_NOT_FOUND", "destination wallet not found", 404)
-        _require_active(source)
-        _require_active(destination)
-        _require_funds(source, amount)
+        async with conn.transaction():
+            await _set_context(conn, actor)
+            accounts = await _lock_accounts(conn, [from_wallet_id, to_wallet_id])
 
-        hits = await rules.evaluate(
-            conn, rules.Payment("p2p", from_wallet_id, user_id, to_wallet_id, amount)
-        )
-        transfer = await _insert_transfer(
+            source = accounts.get(from_wallet_id)
+            _require_own_wallet(source, user_id)
+            destination = accounts.get(to_wallet_id)
+            if destination is None or destination.kind != "user_wallet":
+                raise DomainError("PAYEE_NOT_FOUND", "destination wallet not found", 404)
+            _require_active(source)
+            _require_active(destination)
+            _require_funds(source, amount)
+
+            trace = await rules.evaluate_with_trace(
+                conn, rules.Payment("p2p", from_wallet_id, user_id, to_wallet_id, amount)
+            )
+            transfer = await _insert_transfer(
+                conn,
+                type_="p2p",
+                status=_status_for(trace.hits),
+                amount=amount,
+                source_id=from_wallet_id,
+                destination_id=to_wallet_id,
+                initiated_by=actor,
+                note=note,
+            )
+            if transfer["status"] == "posted":
+                await _move_money(conn, transfer)
+            await _flag(conn, transfer["id"], trace.hits)
+            await audit.record(
+                conn,
+                _decision_record(
+                    transfer_id=transfer["id"],
+                    transfer_type="p2p",
+                    actor=actor,
+                    from_account_id=from_wallet_id,
+                    to_account_id=to_wallet_id,
+                    amount_paise=amount,
+                    inputs=inputs,
+                    trace=trace,
+                    final_decision=transfer["status"],
+                ),
+            )
+            return transfer
+    except Exception as exc:
+        await _record_failure(
             conn,
-            type_="p2p",
-            status=_status_for(hits),
-            amount=amount,
-            source_id=from_wallet_id,
-            destination_id=to_wallet_id,
-            initiated_by=actor,
-            note=note,
+            exc=exc,
+            transfer_type="p2p",
+            actor=actor,
+            from_account_id=from_wallet_id,
+            to_account_id=to_wallet_id,
+            amount_paise=amount,
+            inputs=inputs,
+            trace=trace,
         )
-        if transfer["status"] == "posted":
-            await _move_money(conn, transfer)
-        await _flag(conn, transfer["id"], hits)
-        return transfer
+        raise
 
 
 async def withdraw(
@@ -246,50 +387,89 @@ async def withdraw(
     The rules judge the withdrawn amount, not the fee.
     """
     actor = f"user:{user_id}"
-    async with conn.transaction():
-        await _set_context(conn, actor)
-        cash_out = await _system_account_id(conn, "cash_out")
-        fee_revenue = await _system_account_id(conn, "fee_revenue")
-        ids = [wallet_id, cash_out] + ([fee_revenue] if fee else [])
-        accounts = await _lock_accounts(conn, ids)
+    cash_out: int | None = None
+    trace: rules.DecisionTrace | None = None
+    inputs: dict = {
+        "transfer_type": "withdrawal",
+        "source_id": wallet_id,
+        "source_user_id": user_id,
+        "destination_id": None,
+        "amount_paise": amount,
+        "fee_paise": fee,
+    }
+    try:
+        async with conn.transaction():
+            await _set_context(conn, actor)
+            cash_out = await _system_account_id(conn, "cash_out")
+            inputs["destination_id"] = cash_out
+            fee_revenue = await _system_account_id(conn, "fee_revenue")
+            ids = [wallet_id, cash_out] + ([fee_revenue] if fee else [])
+            accounts = await _lock_accounts(conn, ids)
 
-        wallet = accounts.get(wallet_id)
-        _require_own_wallet(wallet, user_id)
-        _require_active(wallet)
-        _require_funds(wallet, amount + fee)
+            wallet = accounts.get(wallet_id)
+            _require_own_wallet(wallet, user_id)
+            _require_active(wallet)
+            _require_funds(wallet, amount + fee)
 
-        hits = await rules.evaluate(
-            conn, rules.Payment("withdrawal", wallet_id, user_id, cash_out, amount)
-        )
-        status = _status_for(hits)  # the fee is held and released with its withdrawal
-        withdrawal = await _insert_transfer(
-            conn,
-            type_="withdrawal",
-            status=status,
-            amount=amount,
-            source_id=wallet_id,
-            destination_id=cash_out,
-            initiated_by=actor,
-            note=note,
-        )
-        if status == "posted":
-            await _move_money(conn, withdrawal)
-        fee_transfer = None
-        if fee:
-            fee_transfer = await _insert_transfer(
+            trace = await rules.evaluate_with_trace(
+                conn, rules.Payment("withdrawal", wallet_id, user_id, cash_out, amount)
+            )
+            status = _status_for(trace.hits)  # the fee is held and released with its withdrawal
+            withdrawal = await _insert_transfer(
                 conn,
-                type_="fee",
+                type_="withdrawal",
                 status=status,
-                amount=fee,
+                amount=amount,
                 source_id=wallet_id,
-                destination_id=fee_revenue,
+                destination_id=cash_out,
                 initiated_by=actor,
-                parent_transfer_id=withdrawal["id"],
+                note=note,
             )
             if status == "posted":
-                await _move_money(conn, fee_transfer)
-        await _flag(conn, withdrawal["id"], hits)
-        return withdrawal, fee_transfer
+                await _move_money(conn, withdrawal)
+            fee_transfer = None
+            if fee:
+                fee_transfer = await _insert_transfer(
+                    conn,
+                    type_="fee",
+                    status=status,
+                    amount=fee,
+                    source_id=wallet_id,
+                    destination_id=fee_revenue,
+                    initiated_by=actor,
+                    parent_transfer_id=withdrawal["id"],
+                )
+                if status == "posted":
+                    await _move_money(conn, fee_transfer)
+            await _flag(conn, withdrawal["id"], trace.hits)
+            await audit.record(
+                conn,
+                _decision_record(
+                    transfer_id=withdrawal["id"],
+                    transfer_type="withdrawal",
+                    actor=actor,
+                    from_account_id=wallet_id,
+                    to_account_id=cash_out,
+                    amount_paise=amount,
+                    inputs=inputs,
+                    trace=trace,
+                    final_decision=withdrawal["status"],
+                ),
+            )
+            return withdrawal, fee_transfer
+    except Exception as exc:
+        await _record_failure(
+            conn,
+            exc=exc,
+            transfer_type="withdrawal",
+            actor=actor,
+            from_account_id=wallet_id,
+            to_account_id=cash_out,
+            amount_paise=amount,
+            inputs=inputs,
+            trace=trace,
+        )
+        raise
 
 
 async def reverse(

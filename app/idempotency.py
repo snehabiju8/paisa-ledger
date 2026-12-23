@@ -32,6 +32,7 @@ from pydantic import BaseModel
 
 from app.db import get_pool
 from app.errors import DomainError, error_body
+from app.risk import audit
 
 # How long a duplicate waits for the request that holds the key before giving up.
 KEY_WAIT_TIMEOUT = "5s"
@@ -119,46 +120,54 @@ async def run_once(
     scope = _scope(caller)
     request_hash = request.fingerprint(body)
 
-    async with get_pool().connection() as conn, conn.transaction():
-        await conn.execute("SELECT set_config('lock_timeout', %s, true)", (KEY_WAIT_TIMEOUT,))
-        try:
+    pending: list[audit.DecisionRecord] = []
+    token = audit.pending_var.set(pending)
+    try:
+        async with get_pool().connection() as conn, conn.transaction():
+            await conn.execute("SELECT set_config('lock_timeout', %s, true)", (KEY_WAIT_TIMEOUT,))
+            try:
+                cur = await conn.execute(
+                    "INSERT INTO idempotency_keys "
+                    "    (user_id, scope, key, method, path, request_hash) "
+                    "VALUES (%s, %s, %s, %s, %s, %s) "
+                    "ON CONFLICT (scope, key) DO NOTHING RETURNING id",
+                    (user_id, scope, request.key, request.method, request.path, request_hash),
+                )
+            except errors.LockNotAvailable as exc:
+                raise _in_progress() from exc
+            except errors.ForeignKeyViolation as exc:
+                raise DomainError("USER_NOT_FOUND", "user not found", 404) from exc
+            claimed = await cur.fetchone()
+            if claimed is None:
+                return await _replay(conn, scope, request.key, request_hash)
+
+            try:
+                async with conn.transaction():  # SAVEPOINT: undoes the work, keeps the key
+                    result, transfer_id = await operation(conn)
+                status_code, response = success_status, result.model_dump(mode="json")
+            except DomainError as exc:
+                if exc.retryable:
+                    raise  # the whole transaction rolls back, so the key stays free
+                status_code, response = exc.status_code, error_body(exc.code, exc.message)
+                transfer_id = None
+
             cur = await conn.execute(
-                "INSERT INTO idempotency_keys "
-                "    (user_id, scope, key, method, path, request_hash) "
-                "VALUES (%s, %s, %s, %s, %s, %s) "
-                "ON CONFLICT (scope, key) DO NOTHING RETURNING id",
-                (user_id, scope, request.key, request.method, request.path, request_hash),
+                "UPDATE idempotency_keys SET status = 'completed', response_code = %s, "
+                "       response_body = %s, transfer_id = %s "
+                " WHERE id = %s RETURNING response_body",
+                (status_code, Jsonb(response), transfer_id, claimed["id"]),
             )
-        except errors.LockNotAvailable as exc:
-            raise _in_progress() from exc
-        except errors.ForeignKeyViolation as exc:
-            raise DomainError("USER_NOT_FOUND", "user not found", 404) from exc
-        claimed = await cur.fetchone()
-        if claimed is None:
-            return await _replay(conn, scope, request.key, request_hash)
+            # Answer with what was stored, not with `response`: jsonb reorders object keys,
+            # and a replay should be byte for byte the same as the first answer.
+            stored = (await cur.fetchone())["response_body"]
 
-        try:
-            async with conn.transaction():  # SAVEPOINT: undoes the work, keeps the key
-                result, transfer_id = await operation(conn)
-            status_code, response = success_status, result.model_dump(mode="json")
-        except DomainError as exc:
-            if exc.retryable:
-                raise  # the whole transaction rolls back, so the key stays free
-            status_code, response = exc.status_code, error_body(exc.code, exc.message)
-            transfer_id = None
-
-        cur = await conn.execute(
-            "UPDATE idempotency_keys SET status = 'completed', response_code = %s, "
-            "       response_body = %s, transfer_id = %s "
-            " WHERE id = %s RETURNING response_body",
-            (status_code, Jsonb(response), transfer_id, claimed["id"]),
-        )
-        # Answer with what was stored, not with `response`: jsonb reorders object keys,
-        # and a replay should be byte for byte the same as the first answer.
-        stored = (await cur.fetchone())["response_body"]
-
-    # Outside the block: the client hears nothing until COMMIT has succeeded.
-    return JSONResponse(stored, status_code=status_code)
+        # Outside the block: the client hears nothing until COMMIT has succeeded.
+        return JSONResponse(stored, status_code=status_code)
+    finally:
+        audit.pending_var.reset(token)
+        # Transaction has ended and `conn` has been returned to the pool.
+        for entry in pending:
+            await audit.record_after_release(entry)
 
 
 async def delete_expired(conn: AsyncConnection) -> int:
