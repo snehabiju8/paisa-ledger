@@ -15,6 +15,7 @@ class Settings(BaseSettings):
 
     # Redis URL (for future caching/rate limits; money paths stay in Postgres).
     redis_url: str = "redis://localhost:6379/0"
+    sqs_endpoint_url: str | None = None
 
     admin_token: str = "dev-admin-token"
     lab_mode: bool = False

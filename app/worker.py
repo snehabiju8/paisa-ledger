@@ -11,7 +11,7 @@ import signal
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from app import __version__, idempotency
+from app import __version__, idempotency, outbox
 from app.config import Settings, get_settings
 from app.db import close_pool, get_pool, open_pool
 from app.explain import flags
@@ -62,6 +62,8 @@ async def main() -> None:
     await open_pool()
     scheduler = build_scheduler(s)
     scheduler.start()
+    publisher = asyncio.create_task(outbox.publisher_loop(), name="outbox-publisher")
+    consumer = asyncio.create_task(outbox.consumer_loop(), name="outbox-consumer")
     log.info(
         "worker %s started; nightly cron=%r tz=%s", __version__, s.recon_cron, s.scheduler_timezone
     )
@@ -71,6 +73,9 @@ async def main() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
     await stop.wait()
+    publisher.cancel()
+    consumer.cancel()
+    await asyncio.gather(publisher, consumer, return_exceptions=True)
     scheduler.shutdown(wait=False)
     await close_pool()
 

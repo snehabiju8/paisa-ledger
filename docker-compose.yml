@@ -72,7 +72,12 @@ services:
 
   worker:
     build: { context: ., target: runtime }
-    environment: *app-env
+    environment:
+      <<: *app-env
+      SQS_ENDPOINT_URL: ${SQS_ENDPOINT_URL:-http://elasticmq:9324}
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+      AWS_DEFAULT_REGION: us-east-1
     command: ["python", "-m", "app.worker"]
     healthcheck:
       disable: true
@@ -81,7 +86,14 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+      elasticmq:
+        condition: service_started
     restart: unless-stopped
+
+  elasticmq:
+    image: softwaremill/elasticmq-native:1.6.15
+    ports:
+      - "${SQS_HOST_PORT:-9324}:9324"
 
   ollama:
     image: ollama/ollama:latest
@@ -109,12 +121,18 @@ services:
       ADMIN_DATABASE_URL: ${TEST_ADMIN_DATABASE_URL:-postgresql://postgres:postgres@postgres:5432/postgres}
       REDIS_URL: ${TEST_REDIS_URL:-redis://redis:6379/1}
       LLM_PROVIDER: mock
+      SQS_ENDPOINT_URL: ${SQS_ENDPOINT_URL:-http://elasticmq:9324}
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+      AWS_DEFAULT_REGION: us-east-1
     command: ["pytest", "-q"]
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      elasticmq:
+        condition: service_started
 
 volumes:
   pgdata:
