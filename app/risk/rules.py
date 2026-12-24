@@ -7,8 +7,11 @@ thresholds come from `risk_rules.params`.
 A held transfer counts towards the velocity and daily limits; a rejected one does not.
 """
 
+import math
+import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 
 from psycopg import AsyncConnection
 
@@ -17,6 +20,27 @@ BUSINESS_TZ = "Asia/Kolkata"
 
 # Money a user sends out. Fees and reversals are not the user's own decision.
 OUTGOING = ("p2p", "withdrawal")
+
+# Sentinel flag code stored in risk_rules/risk_flags for fallback holds; never executed.
+FALLBACK_RULE_CODE = "RISK_CHECK_FALLBACK"
+
+# Active (monotonic deadline seconds, total budget ms) during evaluate_with_trace().
+_budget_var: ContextVar[tuple[float, int] | None] = ContextVar("risk_budget", default=None)
+
+
+class RiskCheckTimeout(Exception):
+    """The overall time budget for risk-rule evaluation was exhausted."""
+
+
+async def _enforce_budget(conn: AsyncConnection) -> None:
+    budget = _budget_var.get()
+    if budget is None:
+        return
+    deadline_s, total_ms = budget
+    remaining_ms = math.ceil((deadline_s - time.monotonic()) * 1000)
+    if remaining_ms <= 0:
+        raise RiskCheckTimeout(f"risk check budget of {total_ms}ms exceeded")
+    await conn.execute("SELECT set_config('statement_timeout', %s, true)", (f"{remaining_ms}ms",))
 
 
 @dataclass(frozen=True)
@@ -35,13 +59,16 @@ class Hit:
     details: dict
 
 
-@dataclass(frozen=True)
+@dataclass
 class DecisionTrace:
     """Everything needed to audit a risk-rule evaluation, even when no rules fired."""
 
-    rules_evaluated: list[str]
-    rule_params: dict[str, dict]
-    hits: list[Hit]
+    rules_evaluated: list[str] = field(default_factory=list)
+    rule_params: dict[str, dict] = field(default_factory=dict)
+    hits: list[Hit] = field(default_factory=list)
+    fallback_used: bool = False
+    fallback_reason: str | None = None
+    fallback_threshold_paise: int | None = None
 
     def hit_dicts(self) -> list[dict]:
         return [{"code": h.code, "action": h.action, "details": h.details} for h in self.hits]
@@ -71,6 +98,7 @@ async def _new_payee_high_value(conn: AsyncConnection, p: Payment, params: dict)
     if p.amount <= params["threshold_paise"]:
         return None
     # transfers(from_account_id, created_at) INCLUDE (amount, to_account_id)
+    await _enforce_budget(conn)
     cur = await conn.execute(
         "SELECT EXISTS (SELECT 1 FROM transfers "
         "  WHERE from_account_id = %s AND to_account_id = %s "
@@ -95,6 +123,7 @@ async def _kyc_daily_limit(conn: AsyncConnection, p: Payment, params: dict) -> d
     if user is None:
         return None
     # transfers(from_account_id, created_at) INCLUDE (amount, to_account_id)
+    await _enforce_budget(conn)
     cur = await conn.execute(
         "SELECT coalesce(sum(amount), 0)::bigint AS sent FROM transfers "
         " WHERE from_account_id IN (SELECT id FROM accounts WHERE user_id = %(user)s) "
@@ -123,25 +152,65 @@ CHECKS: dict[str, tuple[tuple[str, ...], Check]] = {
 }
 
 
-async def evaluate_with_trace(conn: AsyncConnection, payment: Payment) -> DecisionTrace:
-    """Every enabled rule matching this payment type, its params snapshot, and its hits."""
-    cur = await conn.execute(
-        "SELECT code, action, params FROM risk_rules WHERE enabled ORDER BY code"
+async def evaluate_with_trace(
+    conn: AsyncConnection,
+    payment: Payment,
+    *,
+    draft: DecisionTrace | None = None,
+    timeout_ms: int | None = None,
+) -> DecisionTrace:
+    """Every enabled rule matching this payment type, its params snapshot, and its hits.
+
+    When `draft` is supplied, each rule and any hit are recorded immediately after that
+    rule completes, so partial progress survives if a later rule times out or fails.
+    When `timeout_ms` is supplied, each SQL statement tightens `statement_timeout` to
+    the remaining overall monotonic budget.
+    """
+    trace = draft if draft is not None else DecisionTrace()
+    token = (
+        _budget_var.set((time.monotonic() + timeout_ms / 1000.0, timeout_ms))
+        if timeout_ms is not None
+        else None
     )
-    rules_evaluated: list[str] = []
-    rule_params: dict[str, dict] = {}
-    hits: list[Hit] = []
+    try:
+        if timeout_ms is None:
+            await _evaluate_rules(conn, payment, trace)
+        else:
+            # A statement timeout aborts the current transaction. Isolate rule reads so
+            # rolling back the savepoint restores both the transaction and SET LOCAL state.
+            async with conn.transaction():
+                cur = await conn.execute("SELECT current_setting('statement_timeout') AS timeout")
+                previous_timeout = (await cur.fetchone())["timeout"]
+                await _evaluate_rules(conn, payment, trace)
+                await _enforce_budget(conn)
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', %s, true)", (previous_timeout,)
+                )
+        return trace
+    finally:
+        if token is not None:
+            _budget_var.reset(token)
+
+
+async def _evaluate_rules(conn: AsyncConnection, payment: Payment, trace: DecisionTrace) -> None:
+    await _enforce_budget(conn)
+    cur = await conn.execute(
+        "SELECT code, action, params FROM risk_rules  WHERE enabled AND code <> %s ORDER BY code",
+        (FALLBACK_RULE_CODE,),
+    )
     for rule in await cur.fetchall():
         code = rule["code"]
+        if code not in CHECKS:
+            continue
         types, check = CHECKS[code]
         if payment.type not in types:
             continue
-        rules_evaluated.append(code)
-        rule_params[code] = {"action": rule["action"], "params": rule["params"]}
+        await _enforce_budget(conn)
         details = await check(conn, payment, rule["params"])
+        trace.rules_evaluated.append(code)
+        trace.rule_params[code] = {"action": rule["action"], "params": rule["params"]}
         if details is not None:
-            hits.append(Hit(code, rule["action"], details))
-    return DecisionTrace(rules_evaluated=rules_evaluated, rule_params=rule_params, hits=hits)
+            trace.hits.append(Hit(code, rule["action"], details))
 
 
 async def evaluate(conn: AsyncConnection, payment: Payment) -> list[Hit]:

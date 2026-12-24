@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 
+from app.config import get_settings
 from app.errors import DomainError
 from app.risk import audit, rules
 
@@ -150,6 +151,47 @@ async def _flag(conn: AsyncConnection, transfer_id: int, hits: list[rules.Hit]) 
         )
 
 
+async def _read_kyc_status(conn: AsyncConnection, user_id: int) -> str:
+    cur = await conn.execute(
+        "SELECT kyc_status FROM users WHERE id = %s FOR NO KEY UPDATE", (user_id,)
+    )
+    user = await cur.fetchone()
+    if user is None:
+        raise DomainError("USER_NOT_FOUND", "user not found", 404)
+    return user["kyc_status"]
+
+
+async def _evaluate_risk(
+    conn: AsyncConnection, payment: rules.Payment, kyc_status: str | None = None
+) -> rules.DecisionTrace:
+    settings = get_settings()
+    trace = rules.DecisionTrace()
+    try:
+        await rules.evaluate_with_trace(
+            conn,
+            payment,
+            draft=trace,
+            timeout_ms=settings.risk_check_timeout_ms,
+        )
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"[:500]
+        threshold = settings.risk_check_fallback_hold_paise
+        trace.fallback_used = True
+        trace.fallback_reason = reason
+        trace.fallback_threshold_paise = threshold
+        kyc_hold = payment.type in rules.OUTGOING and kyc_status != "verified"
+        if payment.amount >= threshold or kyc_hold:
+            details = {
+                "reason": type(exc).__name__,
+                "amount_paise": payment.amount,
+                "threshold_paise": threshold,
+            }
+            if kyc_hold:
+                details["kyc_status"] = kyc_status
+            trace.hits.append(rules.Hit(rules.FALLBACK_RULE_CODE, "hold", details))
+    return trace
+
+
 def _status_for(hits: list[rules.Hit]) -> str:
     return "held" if any(hit.action == "hold" for hit in hits) else "posted"
 
@@ -182,6 +224,9 @@ def _decision_record(
         final_decision=final_decision,
         rejection_code=rejection_code,
         rejection_reason=rejection_reason,
+        fallback_used=trace.fallback_used if trace else False,
+        fallback_reason=trace.fallback_reason if trace else None,
+        fallback_threshold_paise=trace.fallback_threshold_paise if trace else None,
     )
 
 
@@ -244,7 +289,7 @@ async def top_up(
             _require_own_wallet(wallet, user_id)
             _require_active(wallet)
 
-            trace = await rules.evaluate_with_trace(
+            trace = await _evaluate_risk(
                 conn, rules.Payment("topup", cash_in, None, wallet_id, amount)
             )
             transfer = await _insert_transfer(
@@ -326,8 +371,11 @@ async def pay(
             _require_active(destination)
             _require_funds(source, amount)
 
-            trace = await rules.evaluate_with_trace(
-                conn, rules.Payment("p2p", from_wallet_id, user_id, to_wallet_id, amount)
+            kyc_status = await _read_kyc_status(conn, source.user_id)
+            trace = await _evaluate_risk(
+                conn,
+                rules.Payment("p2p", from_wallet_id, user_id, to_wallet_id, amount),
+                kyc_status,
             )
             transfer = await _insert_transfer(
                 conn,
@@ -411,8 +459,11 @@ async def withdraw(
             _require_active(wallet)
             _require_funds(wallet, amount + fee)
 
-            trace = await rules.evaluate_with_trace(
-                conn, rules.Payment("withdrawal", wallet_id, user_id, cash_out, amount)
+            kyc_status = await _read_kyc_status(conn, wallet.user_id)
+            trace = await _evaluate_risk(
+                conn,
+                rules.Payment("withdrawal", wallet_id, user_id, cash_out, amount),
+                kyc_status,
             )
             status = _status_for(trace.hits)  # the fee is held and released with its withdrawal
             withdrawal = await _insert_transfer(

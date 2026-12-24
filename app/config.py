@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     # Flat fee charged on each withdrawal (assumption; 0 turns it off).
     withdrawal_fee_paise: int = Field(default=500, ge=0)
 
+    # Risk-check overall budget (ms) and fallback hold threshold (integer paise; 0 = always hold).
+    risk_check_timeout_ms: int = Field(default=200, ge=1, le=30_000)
+    risk_check_fallback_hold_paise: int = Field(default=1_000_000, ge=0)
+
     llm_provider: Literal["mock", "ollama"] = "mock"
     llm_model: str = "qwen2.5:3b-instruct"
     ollama_base_url: str = "http://localhost:11434"

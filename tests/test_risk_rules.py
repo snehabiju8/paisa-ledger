@@ -6,6 +6,8 @@ from collections import Counter
 import psycopg
 import pytest
 
+from app.config import Settings
+from app.ledger import transfer_service
 from tests.dbutil import derived_balance, query, stored_balance
 from tests.helpers import ADMIN, balance, idem, make_wallet, pay, top_up
 
@@ -158,6 +160,105 @@ async def test_unverified_kyc_has_a_daily_limit_across_wallets(client, only_rule
     assert Counter(r.json()["status"] for r in first_day) == {"posted": 1, "held": 1}
 
 
+@pytest.mark.req("R11", "M5.risk-fallback")
+async def test_total_risk_budget_cancels_queries_and_keeps_completed_hits(
+    client, only_rules, monkeypatch
+):
+    a, b = await make_wallet(client, funds=6_000_000), await make_wallet(client)
+    verify_kyc(a)
+    only_rules("LARGE_AMOUNT", "NEW_PAYEE_HIGH_VALUE", "VELOCITY")
+    settings = Settings(risk_check_timeout_ms=120, risk_check_fallback_hold_paise=1_000_000)
+    monkeypatch.setattr(transfer_service, "get_settings", lambda: settings)
+
+    async def slow_check(conn, payment, params):
+        await conn.execute("SELECT pg_sleep(0.055)")
+        return {"amount_paise": payment.amount, "threshold_paise": params.get("threshold_paise", 0)}
+
+    async def slow_no_hit(conn, payment, params):
+        await conn.execute("SELECT pg_sleep(0.055)")
+        return None
+
+    for code, check in (
+        ("LARGE_AMOUNT", slow_check),
+        ("NEW_PAYEE_HIGH_VALUE", slow_no_hit),
+        ("VELOCITY", slow_no_hit),
+    ):
+        types, _ = transfer_service.rules.CHECKS[code]
+        monkeypatch.setitem(transfer_service.rules.CHECKS, code, (types, check))
+
+    r = await pay(client, a, b, 5_500_000)
+
+    assert r.status_code == 201, r.text
+    held = r.json()
+    assert held["status"] == "held"
+    assert flags(held["id"]) == ["LARGE_AMOUNT", "RISK_CHECK_FALLBACK"]
+    [evaluated, hits, used, reason, threshold] = query(
+        "SELECT rules_evaluated, rules_hit, fallback_used, fallback_reason, "
+        "       fallback_threshold_paise FROM risk_decision_audit WHERE transfer_id = %s",
+        held["id"],
+    )[0]
+    assert evaluated == ["LARGE_AMOUNT", "NEW_PAYEE_HIGH_VALUE"]
+    assert [hit["code"] for hit in hits] == ["LARGE_AMOUNT", "RISK_CHECK_FALLBACK"]
+    assert used is True
+    assert reason.startswith("QueryCanceled:")
+    assert threshold == 1_000_000
+    assert (await client.get("/healthz")).status_code == 200
+
+
+@pytest.mark.req("M5.risk-fallback", "M5.hold")
+@pytest.mark.parametrize(("action", "status"), [("release", "posted"), ("reject", "rejected")])
+async def test_unverified_small_transfer_fallback_hold_is_reviewable(
+    client, only_rules, monkeypatch, action, status
+):
+    a, b = await make_wallet(client, funds=1_000), await make_wallet(client)
+    only_rules("LARGE_AMOUNT")
+    settings = Settings(risk_check_timeout_ms=1_000, risk_check_fallback_hold_paise=1_000_000)
+    monkeypatch.setattr(transfer_service, "get_settings", lambda: settings)
+
+    async def fail_check(conn, payment, params):
+        raise RuntimeError("simulated risk query failure")
+
+    types, _ = transfer_service.rules.CHECKS["LARGE_AMOUNT"]
+    monkeypatch.setitem(transfer_service.rules.CHECKS, "LARGE_AMOUNT", (types, fail_check))
+
+    r = await pay(client, a, b, 100)
+
+    assert r.status_code == 201, r.text
+    held = r.json()
+    assert held["status"] == "held"
+    [fallback] = [flag for flag in flags(held["id"]) if flag == "RISK_CHECK_FALLBACK"]
+    queue = await client.get("/admin/transfers?status=held&limit=200", headers=ADMIN)
+    [queued] = [item for item in queue.json()["transfers"] if item["id"] == held["id"]]
+    assert queued["flags"][0]["rule_code"] == fallback
+    assert queued["flags"][0]["details"]["kyc_status"] == "pending"
+
+    reviewed = await review(client, held["id"], action)
+
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()["status"] == status
+    assert stored_balance(a.id) == (900 if action == "release" else 1_000)
+    assert stored_balance(b.id) == (100 if action == "release" else 0)
+
+
+@pytest.mark.req("M5.risk-fallback")
+async def test_unreadable_kyc_status_prevents_posting(client, monkeypatch):
+    a, b = await make_wallet(client, funds=1_000), await make_wallet(client)
+
+    async def unreadable(conn, user_id):
+        raise RuntimeError("KYC unavailable")
+
+    monkeypatch.setattr(transfer_service, "_read_kyc_status", unreadable)
+
+    r = await pay(client, a, b, 100)
+
+    assert r.status_code == 500
+    assert stored_balance(a.id) == 1_000
+    assert stored_balance(b.id) == 0
+    assert query(
+        "SELECT count(*) FROM transfers WHERE type = 'p2p' AND from_account_id = %s", a.id
+    ) == [(0,)]
+
+
 @pytest.mark.req("R11")
 async def test_verified_users_have_no_daily_limit(client, only_rules):
     a, b = await make_wallet(client, funds=3_000_000), await make_wallet(client)
@@ -280,6 +381,7 @@ async def test_an_admin_can_change_a_threshold(client, only_rules):
     ("code", "body", "status"),
     [
         ("NO_SUCH_RULE", {"enabled": False}, 404),
+        ("RISK_CHECK_FALLBACK", {"enabled": True}, 404),
         ("VELOCITY", {}, 400),
         ("VELOCITY", {"params": {"max_count": 0, "window_minutes": 10}}, 400),
         ("VELOCITY", {"params": {"max_count": 5}}, 400),

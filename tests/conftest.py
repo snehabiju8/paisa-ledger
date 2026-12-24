@@ -67,7 +67,10 @@ def pytest_sessionfinish(session):
 
 def _set_rules(enabled: bool) -> None:
     with psycopg.connect(os.environ["OWNER_DATABASE_URL"], autocommit=True) as conn:
-        conn.execute("UPDATE risk_rules SET enabled = %s", (enabled,))
+        conn.execute(
+            "UPDATE risk_rules SET enabled = %s WHERE code <> 'RISK_CHECK_FALLBACK'",
+            (enabled,),
+        )
 
 
 @pytest.fixture(scope="session", autouse=True)

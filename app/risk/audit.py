@@ -38,6 +38,9 @@ class DecisionRecord:
     final_decision: str = "rejected"
     rejection_code: str | None = None
     rejection_reason: str | None = None
+    fallback_used: bool = False
+    fallback_reason: str | None = None
+    fallback_threshold_paise: int | None = None
 
 
 pending_var: ContextVar[list[DecisionRecord] | None] = ContextVar(
@@ -48,10 +51,12 @@ _INSERT_SQL = (
     "INSERT INTO risk_decision_audit ("
     "    transfer_id, transfer_type, actor, from_account_id, to_account_id, "
     "    amount_paise, inputs, rules_evaluated, rule_params, rules_hit, "
-    "    final_decision, rejection_code, rejection_reason"
+    "    final_decision, rejection_code, rejection_reason, "
+    "    fallback_used, fallback_reason, fallback_threshold_paise"
     ") VALUES ("
     "    %s, %s, %s, %s, %s, "
     "    %s, %s, %s, %s, %s, "
+    "    %s, %s, %s, "
     "    %s, %s, %s"
     ")"
 )
@@ -75,6 +80,9 @@ async def record(conn: AsyncConnection, entry: DecisionRecord) -> None:
             entry.final_decision,
             entry.rejection_code,
             entry.rejection_reason,
+            entry.fallback_used,
+            entry.fallback_reason,
+            entry.fallback_threshold_paise,
         ),
     )
 
