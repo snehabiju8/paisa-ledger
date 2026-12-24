@@ -16,20 +16,15 @@ def withdrawal_fallback_rule():
     def enable() -> None:
         with psycopg.connect(os.environ["OWNER_DATABASE_URL"], autocommit=True) as conn:
             conn.execute(
-                "UPDATE risk_rules SET enabled = %s, params = %s::jsonb "
-                "WHERE code = %s",
+                "UPDATE risk_rules SET enabled = %s, params = %s::jsonb WHERE code = %s",
                 (True, '{"threshold_paise": 5000000}', "LARGE_AMOUNT"),
             )
-            conn.execute(
-                "UPDATE risk_rules SET enabled = false WHERE code <> 'LARGE_AMOUNT'"
-            )
+            conn.execute("UPDATE risk_rules SET enabled = false WHERE code <> 'LARGE_AMOUNT'")
 
     enable()
     yield
     with psycopg.connect(os.environ["OWNER_DATABASE_URL"], autocommit=True) as conn:
-        conn.execute(
-            "UPDATE risk_rules SET enabled = false WHERE code <> 'RISK_CHECK_FALLBACK'"
-        )
+        conn.execute("UPDATE risk_rules SET enabled = false WHERE code <> 'RISK_CHECK_FALLBACK'")
 
 
 async def withdraw(client, wallet, amount: int):

@@ -142,6 +142,30 @@ async def _move_money(conn: AsyncConnection, transfer: dict) -> None:
     )
 
 
+async def _record_money_movement(conn: AsyncConnection, action: str, transfers: list[dict]) -> None:
+    await conn.execute(
+        "INSERT INTO outbox_events (event_type, payload) VALUES (%s, %s)",
+        (
+            "money_movement",
+            Jsonb(
+                {
+                    "action": action,
+                    "transfers": [
+                        {
+                            "id": transfer["id"],
+                            "type": transfer["type"],
+                            "amount_paise": transfer["amount"],
+                            "from_account_id": transfer["from_account_id"],
+                            "to_account_id": transfer["to_account_id"],
+                        }
+                        for transfer in transfers
+                    ],
+                }
+            ),
+        ),
+    )
+
+
 async def _flag(conn: AsyncConnection, transfer_id: int, hits: list[rules.Hit]) -> None:
     for hit in hits:
         await conn.execute(
@@ -304,6 +328,7 @@ async def top_up(
             )
             if transfer["status"] == "posted":
                 await _move_money(conn, transfer)
+                await _record_money_movement(conn, "topup", [transfer])
             await _flag(conn, transfer["id"], trace.hits)
             await audit.record(
                 conn,
@@ -389,6 +414,7 @@ async def pay(
             )
             if transfer["status"] == "posted":
                 await _move_money(conn, transfer)
+                await _record_money_movement(conn, "transfer", [transfer])
             await _flag(conn, transfer["id"], trace.hits)
             await audit.record(
                 conn,
@@ -492,6 +518,10 @@ async def withdraw(
                 )
                 if status == "posted":
                     await _move_money(conn, fee_transfer)
+            if status == "posted":
+                await _record_money_movement(
+                    conn, "withdrawal", [withdrawal, *([fee_transfer] if fee_transfer else [])]
+                )
             await _flag(conn, withdrawal["id"], trace.hits)
             await audit.record(
                 conn,
@@ -568,6 +598,7 @@ async def reverse(
         )
         await _move_money(conn, reversal)
         await conn.execute("UPDATE transfers SET status = 'reversed' WHERE id = %s", (transfer_id,))
+        await _record_money_movement(conn, "reversal", [reversal])
         return reversal
 
 
@@ -634,6 +665,7 @@ async def release(
             row = await _set_status(conn, t["id"], "posted")
             await _move_money(conn, row)
             posted.append(row)
+        await _record_money_movement(conn, "release", posted)
         return posted[0]
 
 
