@@ -178,3 +178,23 @@ class StatementOut(BaseModel):
     entries: list[StatementLine]
     next_offset: int | None
     next_cursor: str | None
+
+
+class TransferHistoryLine(BaseModel):
+    entry_id: int
+    transfer_id: int
+    type: str
+    status: str
+    direction: str
+    amount_paise: int
+    counterparty_wallet_id: int
+    note: str | None
+    created_at: datetime
+
+
+class TransferHistoryOut(BaseModel):
+    wallet_id: int
+    limit: int
+    offset: int
+    entries: list[TransferHistoryLine]
+    next_offset: int | None

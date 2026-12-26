@@ -12,7 +12,6 @@ CREATE ROLE ledger_app   LOGIN PASSWORD 'app';
 
 CREATE DATABASE paisa      OWNER ledger_owner;
 CREATE DATABASE paisa_test OWNER ledger_owner;
-CREATE DATABASE paisa_load OWNER ledger_owner;
 
 \connect paisa
 ALTER SCHEMA public OWNER TO ledger_owner;
@@ -26,17 +25,6 @@ ALTER DEFAULT PRIVILEGES FOR ROLE ledger_owner IN SCHEMA public
     GRANT EXECUTE ON FUNCTIONS TO ledger_app;
 
 \connect paisa_test
-ALTER SCHEMA public OWNER TO ledger_owner;
-REVOKE ALL ON SCHEMA public FROM PUBLIC;
-GRANT USAGE ON SCHEMA public TO ledger_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE ledger_owner IN SCHEMA public
-    GRANT SELECT, INSERT, UPDATE ON TABLES TO ledger_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE ledger_owner IN SCHEMA public
-    GRANT USAGE, SELECT ON SEQUENCES TO ledger_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE ledger_owner IN SCHEMA public
-    GRANT EXECUTE ON FUNCTIONS TO ledger_app;
-
-\connect paisa_load
 ALTER SCHEMA public OWNER TO ledger_owner;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO ledger_app;

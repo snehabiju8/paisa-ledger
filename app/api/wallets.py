@@ -10,6 +10,8 @@ from app.api.schemas import (
     BalanceOut,
     PathId,
     StatementOut,
+    TransferHistoryLine,
+    TransferHistoryOut,
     TransferOut,
     WithdrawalOut,
 )
@@ -145,4 +147,54 @@ async def statement(
         entries=page,
         next_offset=offset + limit if more and not after else None,
         next_cursor=encode_cursor(page[-1]["created_at"], page[-1]["entry_id"]) if more else None,
+    )
+
+
+@router.get("/{wallet_id}/history", response_model=TransferHistoryOut)
+async def transfer_history(
+    wallet_id: PathId,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=MAX_ID),
+    caller: int = Depends(current_user),
+):
+    """Read owned wallet history. Held/rejected rows remain visible to the sender, not recipient."""
+    async with get_pool().connection() as conn:
+        await _own_wallet(conn, wallet_id, caller)
+        cur = await conn.execute(
+            "SELECT id, type, status, amount, from_account_id, to_account_id, note, "
+            "       created_at "
+            "  FROM transfers "
+            " WHERE from_account_id = %s "
+            "    OR (to_account_id = %s AND status IN ('posted', 'reversed')) "
+            " ORDER BY created_at DESC, id DESC "
+            " LIMIT %s OFFSET %s",
+            (wallet_id, wallet_id, limit + 1, offset),
+        )
+        rows = await cur.fetchall()
+
+    page = rows[:limit]
+    entries = [
+        TransferHistoryLine(
+            entry_id=row["id"],
+            transfer_id=row["id"],
+            type=row["type"],
+            status=row["status"],
+            direction="debit" if row["from_account_id"] == wallet_id else "credit",
+            amount_paise=row["amount"],
+            counterparty_wallet_id=(
+                row["to_account_id"]
+                if row["from_account_id"] == wallet_id
+                else row["from_account_id"]
+            ),
+            note=row["note"],
+            created_at=row["created_at"],
+        )
+        for row in page
+    ]
+    return TransferHistoryOut(
+        wallet_id=wallet_id,
+        limit=limit,
+        offset=offset,
+        entries=entries,
+        next_offset=offset + limit if len(rows) > limit else None,
     )

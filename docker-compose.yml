@@ -12,6 +12,15 @@ x-app-env: &app-env
   WITHDRAWAL_FEE_PAISE: ${WITHDRAWAL_FEE_PAISE:-500}
 
 services:
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "${FRONTEND_HOST_PORT:-8080}:80"
+    depends_on:
+      api:
+        condition: service_started
+
   postgres:
     image: postgres:17-alpine
     environment:

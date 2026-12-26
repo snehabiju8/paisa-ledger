@@ -9,7 +9,6 @@ from pathlib import Path
 
 from locust import HttpUser, between, events, task
 
-
 WALLETS_FILE = Path("/load/results/wallets.json")
 DATA = json.loads(WALLETS_FILE.read_text())
 WALLETS = DATA["wallets"]
@@ -45,10 +44,7 @@ class TransferUser(HttpUser):
     wait_time = between(0.05, 0.15)
 
     def on_start(self) -> None:
-        self.replays = [
-            self._new_replay()
-            for _ in range(20)
-        ]
+        self.replays = [self._new_replay() for _ in range(20)]
 
     def _new_replay(self) -> dict:
         source = random.choice(WALLETS)

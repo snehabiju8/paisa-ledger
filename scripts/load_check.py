@@ -5,7 +5,6 @@ import os
 
 import psycopg
 
-
 OWNER_URL = os.environ.get(
     "LOAD_OWNER_DATABASE_URL",
     "postgresql://ledger_owner:owner@localhost:5544/paisa_load",
@@ -16,14 +15,13 @@ def fetch_one(conn: psycopg.Connection, sql: str, params: tuple = ()) -> dict:
     cur = conn.execute(sql, params)
     row = cur.fetchone()
     columns = [description.name for description in cur.description]
-    return dict(zip(columns, row))
+    return dict(zip(columns, row, strict=False))
 
 
 def main() -> None:
     with psycopg.connect(OWNER_URL) as conn:
         stored_negative = conn.execute(
-            "SELECT count(*) AS count FROM accounts "
-            "WHERE kind = 'user_wallet' AND balance < 0"
+            "SELECT count(*) AS count FROM accounts WHERE kind = 'user_wallet' AND balance < 0"
         ).fetchone()[0]
         ledger_negative = conn.execute(
             "SELECT count(*) AS count FROM ("
@@ -34,12 +32,10 @@ def main() -> None:
             ") x WHERE balance < 0"
         ).fetchone()[0]
         debits = conn.execute(
-            "SELECT coalesce(sum(amount), 0)::bigint FROM ledger_entries "
-            "WHERE direction = 'debit'"
+            "SELECT coalesce(sum(amount), 0)::bigint FROM ledger_entries WHERE direction = 'debit'"
         ).fetchone()[0]
         credits = conn.execute(
-            "SELECT coalesce(sum(amount), 0)::bigint FROM ledger_entries "
-            "WHERE direction = 'credit'"
+            "SELECT coalesce(sum(amount), 0)::bigint FROM ledger_entries WHERE direction = 'credit'"
         ).fetchone()[0]
         p2p_counts = {
             row[0]: row[1]
@@ -68,9 +64,7 @@ def main() -> None:
             "SELECT count(*) FROM idempotency_keys "
             "WHERE status = 'completed' AND response_code = 201"
         ).fetchone()[0]
-        outbox_events = conn.execute(
-            "SELECT count(*) FROM outbox_events"
-        ).fetchone()[0]
+        outbox_events = conn.execute("SELECT count(*) FROM outbox_events").fetchone()[0]
 
     result = {
         "database": "paisa_load",

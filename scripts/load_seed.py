@@ -7,7 +7,6 @@ from pathlib import Path
 
 import httpx
 
-
 API = os.environ.get("LOAD_API_URL", "http://localhost:18000")
 OUT = Path(os.environ.get("LOAD_WALLETS_FILE", "docs/load-results/wallets.json"))
 ADMIN = {"X-Admin-Token": "dev-admin-token"}
