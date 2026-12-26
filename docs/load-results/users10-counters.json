@@ -1,0 +1,8 @@
+{
+  "posted": 7904,
+  "held": 0,
+  "failed": 0,
+  "wallet_busy": 0,
+  "idempotency_replay": 578,
+  "idempotency_in_progress": 0
+}

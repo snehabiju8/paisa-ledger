@@ -134,6 +134,89 @@ services:
       elasticmq:
         condition: service_started
 
+  load-db:
+    profiles: ["load"]
+    image: postgres:17-alpine
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: postgres
+    command:
+      - /bin/sh
+      - -c
+      - |
+        until pg_isready -h postgres -U postgres -d postgres >/dev/null 2>&1; do sleep 1; done
+        if ! psql -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='paisa_load'" | grep -q 1; then
+          psql -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE paisa_load OWNER ledger_owner"
+        fi
+        psql -d paisa_load -v ON_ERROR_STOP=1 -c "ALTER SCHEMA public OWNER TO ledger_owner"
+        psql -d paisa_load -v ON_ERROR_STOP=1 -c "REVOKE ALL ON SCHEMA public FROM PUBLIC"
+        psql -d paisa_load -v ON_ERROR_STOP=1 -c "GRANT USAGE ON SCHEMA public TO ledger_app"
+        psql -d paisa_load -v ON_ERROR_STOP=1 -c "ALTER DEFAULT PRIVILEGES FOR ROLE ledger_owner IN SCHEMA public GRANT SELECT, INSERT, UPDATE ON TABLES TO ledger_app"
+        psql -d paisa_load -v ON_ERROR_STOP=1 -c "ALTER DEFAULT PRIVILEGES FOR ROLE ledger_owner IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ledger_app"
+        psql -d paisa_load -v ON_ERROR_STOP=1 -c "ALTER DEFAULT PRIVILEGES FOR ROLE ledger_owner IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO ledger_app"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  load-migrate:
+    profiles: ["load"]
+    image: ghcr.io/amacneil/dbmate:2
+    environment:
+      DATABASE_URL: postgres://ledger_owner:owner@postgres:5432/paisa_load?sslmode=disable
+      DBMATE_MIGRATIONS_DIR: /migrations
+      DBMATE_NO_DUMP_SCHEMA: "true"
+    command: ["--wait", "up"]
+    volumes:
+      - ./migrations:/migrations:ro
+    depends_on:
+      load-db:
+        condition: service_completed_successfully
+
+  load-api:
+    profiles: ["load"]
+    build: { context: ., target: runtime }
+    environment:
+      DATABASE_URL: postgresql://ledger_app:app@postgres:5432/paisa_load
+      REDIS_URL: redis://redis:6379/0
+      ADMIN_TOKEN: dev-admin-token
+      LLM_PROVIDER: mock
+      LLM_MODEL: qwen2.5:3b-instruct
+      LAB_MODE: "0"
+    ports:
+      - "18000:8000"
+    depends_on:
+      load-migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  load-seed:
+    profiles: ["load"]
+    build: { context: ., target: runtime }
+    environment:
+      LOAD_API_URL: http://load-api:8000
+      LOAD_WALLETS_FILE: /load/wallets.json
+      LLM_PROVIDER: mock
+    volumes:
+      - ./docs/load-results:/load
+    command: ["python", "-m", "scripts.load_seed"]
+    depends_on:
+      load-api:
+        condition: service_healthy
+
+  load-locust:
+    profiles: ["load"]
+    image: locustio/locust:2.42.1
+    volumes:
+      - ./scripts/locustfile.py:/load/locustfile.py:ro
+      - ./docs/load-results:/load/results
+    ports:
+      - "18089:8089"
+    depends_on:
+      load-api:
+        condition: service_healthy
+
 volumes:
   pgdata:
   redisdata:
