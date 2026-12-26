@@ -208,7 +208,7 @@ async def test_total_risk_budget_cancels_queries_and_keeps_completed_hits(
 @pytest.mark.req("M5.risk-fallback", "M5.hold")
 @pytest.mark.parametrize(("action", "status"), [("release", "posted"), ("reject", "rejected")])
 async def test_unverified_small_transfer_fallback_hold_is_reviewable(
-    client, only_rules, monkeypatch, action, status
+    client, only_rules, clear_held_transfers, monkeypatch, action, status
 ):
     a, b = await make_wallet(client, funds=1_000), await make_wallet(client)
     only_rules("LARGE_AMOUNT")
@@ -349,7 +349,9 @@ async def test_a_held_withdrawal_takes_its_fee_with_it(client, only_rules):
 
 
 @pytest.mark.req("M5.hold")
-async def test_the_review_queue_lists_held_transfers_with_their_flags(client, only_rules):
+async def test_the_review_queue_lists_held_transfers_with_their_flags(
+    client, only_rules, clear_held_transfers
+):
     a, b = await make_wallet(client, funds=6_000_000), await make_wallet(client)
     only_rules("LARGE_AMOUNT", "NEW_PAYEE_HIGH_VALUE")
     held = (await pay(client, a, b, 5_500_000)).json()

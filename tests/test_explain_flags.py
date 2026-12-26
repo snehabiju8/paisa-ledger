@@ -111,7 +111,7 @@ async def test_the_nightly_job_explains_flags(flagged):
 
 
 @pytest.mark.req("M5.explain-flags")
-async def test_the_review_queue_shows_the_explanation(client, flagged):
+async def test_the_review_queue_shows_the_explanation(client, flagged, clear_held_transfers):
     _, transfer_id = flagged
     await flags.explain_pending(MockLLM())
 

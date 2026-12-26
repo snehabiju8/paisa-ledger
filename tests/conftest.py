@@ -82,6 +82,21 @@ def fraud_rules_off():
     _set_rules(True)
 
 
+@pytest.fixture
+def clear_held_transfers():
+    """Clear accumulated held transfers before review-queue tests."""
+    with psycopg.connect(os.environ["OWNER_DATABASE_URL"], autocommit=True) as conn:
+        database = conn.execute("SELECT current_database()").fetchone()[0]
+        if database != "paisa_test":
+            raise RuntimeError(
+                f"clear_held_transfers refuses to run outside paisa_test (got {database})"
+            )
+        with conn.transaction():
+            conn.execute("SELECT set_config('app.actor', 'test_cleanup', true)")
+            conn.execute("SELECT set_config('app.reason', 'test cleanup', true)")
+            conn.execute("UPDATE transfers SET status = 'rejected' WHERE status = 'held'")
+
+
 @pytest.fixture(scope="session")
 async def app():
     async with fastapi_app.router.lifespan_context(fastapi_app):

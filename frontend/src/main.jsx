@@ -69,6 +69,32 @@ function Status({ value }) {
   return <span className={`status status-${normalized}`}><span aria-hidden="true" />{label}</span>;
 }
 
+const RISK_REASONS = {
+  LARGE_AMOUNT: "Amount is above the large-payment limit",
+  KYC_DAILY_LIMIT: "Over the daily limit for an unverified user",
+  VELOCITY: "Too many payments in a short time",
+  NEW_PAYEE_HIGH_VALUE: "Large first payment to this recipient",
+  RISK_CHECK_FALLBACK: "Risk check was unavailable",
+};
+
+function historyType(entry) {
+  if (entry.type === "topup") return "Top-up";
+  if (entry.type === "withdrawal") return "Withdrawal";
+  if (entry.type === "fee") return "Fee";
+  if (entry.type === "reversal") return "Reversal";
+  return entry.direction === "debit" ? "Sent" : "Received";
+}
+
+function historyCounterparty(entry) {
+  if (entry.type === "topup") return "To this wallet";
+  if (entry.type === "withdrawal") return "From this wallet";
+  if (entry.type === "fee") return "Ledger fee";
+  if (entry.type === "reversal") return "Reversal";
+  return entry.direction === "debit"
+    ? `To wallet ${entry.counterparty_wallet_id}`
+    : `From wallet ${entry.counterparty_wallet_id}`;
+}
+
 function App() {
   const [area, setArea] = useState("user");
   const [userId, setUserId] = useState("");
@@ -80,11 +106,13 @@ function App() {
   return (
     <div className="app-shell">
       <header className="topbar">
-        <div className="brand">Paisa Ledger</div>
-        <nav className="area-tabs" aria-label="Application area">
-          <button className={area === "user" ? "active" : ""} onClick={() => setArea("user")}>User</button>
-          <button className={area === "admin" ? "active" : ""} onClick={() => setArea("admin")}>Admin</button>
-        </nav>
+        <div className="header-container">
+          <div className="brand">Paisa Ledger</div>
+          <nav className="area-tabs" aria-label="Application area">
+            <button className={area === "user" ? "active" : ""} onClick={() => setArea("user")}>User</button>
+            <button className={area === "admin" ? "active" : ""} onClick={() => setArea("admin")}>Admin</button>
+          </nav>
+        </div>
       </header>
       {area === "user" ? (
         <UserArea
@@ -118,9 +146,8 @@ function Login({ type = "demo", userId, setUserId, walletId, setWalletId, onLogi
   return (
     <main className="login-wrap">
       <section className="login-panel" aria-labelledby="demo-login-title">
-        <p className="eyebrow">Demo access</p>
-        <h1 id="demo-login-title">Open a user view</h1>
-        <p className="muted">This demo login sends the selected user ID in memory only. It is not secure authentication.</p>
+        <h1 id="demo-login-title">Open a demo account</h1>
+        <p className="muted">Demo sign-in. Enter a user ID and wallet ID. This is not secure authentication.</p>
         <form onSubmit={submit}>
           <label>
             User ID
@@ -263,7 +290,6 @@ function UserArea({ userId, setUserId, walletId, setWalletId, signedIn, setSigne
     <main className="main-content">
       <div className="account-bar">
         <div>
-          <p className="eyebrow">Demo user account</p>
           <p className="account-meta">User {userId} · Wallet {walletId}</p>
         </div>
         <button className="text-button" type="button" onClick={signOut}>Sign out</button>
@@ -289,7 +315,7 @@ function UserArea({ userId, setUserId, walletId, setWalletId, signedIn, setSigne
             <input inputMode="decimal" placeholder="0.00" value={amount} disabled={sending} onChange={(e) => changePaymentField(setAmount, e.target.value)} />
           </label>
           <label className="note-field">
-            Note <span className="optional">(optional)</span>
+            <span>Note <span className="optional">(optional)</span></span>
             <input maxLength={280} value={note} disabled={sending} onChange={(e) => changePaymentField(setNote, e.target.value)} />
           </label>
           <button className="primary send-button" type="submit" disabled={sending}>
@@ -306,7 +332,7 @@ function UserArea({ userId, setUserId, walletId, setWalletId, signedIn, setSigne
         {historyLoading ? (
           <div className="table-state" role="status">Loading transactions…</div>
         ) : entries.length === 0 ? (
-          <div className="table-state">No transactions yet.</div>
+          <div className="table-state">No transactions in this wallet yet.</div>
         ) : (
           <div className="table-wrap">
             <table>
@@ -314,7 +340,7 @@ function UserArea({ userId, setUserId, walletId, setWalletId, signedIn, setSigne
                 <tr>
                   <th>Date</th>
                   <th>Type</th>
-                  <th>Wallet</th>
+                  <th>To / From</th>
                   <th className="money">Amount</th>
                   <th>Status</th>
                 </tr>
@@ -323,8 +349,8 @@ function UserArea({ userId, setUserId, walletId, setWalletId, signedIn, setSigne
                 {entries.map((entry) => (
                   <tr key={entry.entry_id}>
                     <td>{new Date(entry.created_at).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}</td>
-                    <td>{entry.direction === "debit" ? "Sent" : "Received"}</td>
-                    <td>{entry.counterparty_wallet_id}</td>
+                    <td>{historyType(entry)}</td>
+                    <td>{historyCounterparty(entry)}</td>
                     <td className={`money ${entry.direction === "debit" ? "debit" : "credit"}`}>
                       {entry.direction === "debit" ? "− " : "+ "}{paiseToRupees(entry.amount_paise)}
                     </td>
@@ -413,9 +439,8 @@ function AdminArea({ adminToken, setAdminToken, signedIn, setSignedIn }) {
     return (
       <main className="login-wrap">
         <section className="login-panel" aria-labelledby="admin-login-title">
-          <p className="eyebrow">Admin review</p>
-          <h1 id="admin-login-title">Enter admin token</h1>
-          <p className="muted">The token stays in memory and is cleared when this page reloads.</p>
+          <h1 id="admin-login-title">Admin sign-in</h1>
+          <p className="muted">You'll need to enter the token again if you reload the page.</p>
           <form onSubmit={(event) => { event.preventDefault(); if (adminToken) setSignedIn(true); }}>
             <label>
               Admin token
@@ -432,8 +457,7 @@ function AdminArea({ adminToken, setAdminToken, signedIn, setSignedIn }) {
     <main className="main-content admin-content">
       <div className="account-bar">
         <div>
-          <p className="eyebrow">Admin review</p>
-          <p className="account-meta">Held transfers</p>
+          <h1 className="page-heading">Held transfers</h1>
         </div>
         <button className="text-button" type="button" onClick={() => { setSignedIn(false); setAdminToken(""); setItems([]); }}>Clear token</button>
       </div>
@@ -464,7 +488,6 @@ function AdminArea({ adminToken, setAdminToken, signedIn, setSignedIn }) {
             <section className="detail-panel" aria-labelledby="detail-title">
               <div className="detail-heading">
                 <div>
-                  <p className="eyebrow">Held transfer</p>
                   <h2 id="detail-title">Transfer {selected.id}</h2>
                 </div>
                 <Status value="held" />
@@ -480,7 +503,7 @@ function AdminArea({ adminToken, setAdminToken, signedIn, setSignedIn }) {
                   <ul>
                     {selected.flags.map((flag, index) => (
                       <li key={`${flag.rule_code}-${index}`}>
-                        <strong>{flag.explanation || flag.rule_code}</strong>
+                        <strong>{RISK_REASONS[flag.rule_code] || flag.explanation || flag.rule_code}</strong>
                         {flag.llm_label && <span>Review label: {flag.llm_label}</span>}
                       </li>
                     ))}
